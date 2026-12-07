@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Nex Browser · 云浏览器</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="browser">
+    <!-- 标签栏 -->
+    <div class="tabbar">
+      <div class="tab-strip" id="tab-strip"></div>
+      <button class="new-tab-btn" id="new-tab-btn" title="新建标签页 (Ctrl+T)">+</button>
+      <div class="tabbar-spacer"></div>
+      <div class="win-controls">
+        <span class="win-dot min"></span>
+        <span class="win-dot max"></span>
+        <span class="win-dot close"></span>
+      </div>
+    </div>
+
+    <!-- 工具栏 -->
+    <div class="toolbar">
+      <div class="nav-buttons">
+        <button class="nav-btn" id="btn-back" title="后退 (Alt+←)">
+          <svg viewBox="0 0 24 24"><path d="M20 11H7.8l5.6-5.6L12 4l-8 8 8 8 1.4-1.4L7.8 13H20z"/></svg>
+        </button>
+        <button class="nav-btn" id="btn-forward" title="前进 (Alt+→)">
+          <svg viewBox="0 0 24 24"><path d="M4 13h12.2l-5.6 5.6L12 20l8-8-8-8-1.4 1.4 5.6 5.6H4z"/></svg>
+        </button>
+        <button class="nav-btn" id="btn-reload" title="刷新 (Ctrl+R / F5)">
+          <svg viewBox="0 0 24 24"><path d="M17.65 6.35A8 8 0 1 0 19.73 14h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4z"/></svg>
+        </button>
+      </div>
+
+      <div class="address-bar" id="address-bar">
+        <span class="secure-icon" id="secure-icon" title="连接安全">
+          <svg viewBox="0 0 24 24"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11z"/></svg>
+        </span>
+        <input type="text" id="url-input" spellcheck="false" autocomplete="off" placeholder="输入网址或搜索内容">
+        <button class="addr-action" id="btn-star" title="收藏">
+          <svg viewBox="0 0 24 24"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+        </button>
+      </div>
+
+      <div class="toolbar-right">
+        <div class="conn-pill" id="conn-pill"><span class="conn-dot"></span><span id="conn-text">连接中</span></div>
+        <button class="nav-btn" id="btn-bookmarks" title="收藏夹 (Ctrl+Shift+O)">
+          <svg viewBox="0 0 24 24"><path d="M4 4h6c1.1 0 2 .9 2 2 0-1.1.9-2 2-2h6a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-6c-1.1 0-2-.9-2-2 0 1.1-.9 2-2 2H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm5 2H5v12h4c.55 0 1-.45 1-1V7c0-.55-.45-1-1-1zm6 0v12c0 .55.45 1 1 1h4V5h-4c-.55 0-1 .45-1 1z"/></svg>
+        </button>
+        <button class="nav-btn" id="btn-sound" title="开启声音">
+          <svg id="sound-icon" viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
+        </button>
+        <button class="nav-btn" id="btn-menu" title="菜单">
+          <svg viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2m0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2m0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- 页面视口 -->
+    <div class="viewport" id="viewport">
+      <img id="screen" alt="远程页面" draggable="false">
+      <div class="loading-bar" id="loading-bar"></div>
+      <div class="welcome" id="welcome">
+        <div class="welcome-logo">🌐</div>
+        <h1>Nex Browser</h1>
+        <p>在上方地址栏输入网址，开始浏览</p>
+        <div class="welcome-hints">
+          <span>输入网址直达</span><span>·</span><span>输入关键词搜索</span><span>·</span><span>登录态自动保留</span>
+        </div>
+      </div>
+      <textarea id="keyboard-capture" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="键盘输入"></textarea>
+    </div>
+
+    <!-- 状态栏 -->
+    <div class="statusbar">
+      <span id="status-url">就绪</span>
+      <span class="status-right"><span id="status-fps"></span> 云端渲染</span>
+    </div>
+  </div>
+
+  <!-- 自定义右键菜单 -->
+  <div class="context-menu" id="context-menu">
+    <div class="ctx-item" data-act="back">← 后退</div>
+    <div class="ctx-item" data-act="forward">→ 前进</div>
+    <div class="ctx-item" data-act="reload">↻ 重新加载</div>
+    <div class="ctx-sep"></div>
+    <div class="ctx-item" data-act="copyurl">复制页面地址</div>
+    <div class="ctx-item" data-act="selectall">全选</div>
+    <div class="ctx-sep"></div>
+    <div class="ctx-item" data-act="source">查看页面源代码</div>
+  </div>
+
+  <!-- 浏览器菜单 -->
+  <div class="browser-menu" id="browser-menu">
+    <div class="ctx-item" data-act="newtab">新建标签页 <kbd>Ctrl+T</kbd></div>
+    <div class="ctx-item" data-act="closetab">关闭标签页 <kbd>Ctrl+W</kbd></div>
+    <div class="ctx-sep"></div>
+    <div class="ctx-item" data-act="reload">重新加载 <kbd>Ctrl+R</kbd></div>
+    <div class="ctx-item" data-act="focusaddr">前往地址栏 <kbd>Ctrl+L</kbd></div>
+    <div class="ctx-item" data-act="bookmarks">收藏夹 <kbd>Ctrl+Shift+O</kbd></div>
+    <div class="ctx-sep"></div>
+    <div class="ctx-item" data-act="about">关于 Nex Browser</div>
+  </div>
+
+  <!-- 收藏夹面板 -->
+  <div class="bookmarks-panel" id="bookmarks-panel">
+    <div class="bm-header">
+      <span class="bm-title">⭐ 收藏夹</span>
+      <button class="bm-close" id="bm-close" title="关闭">×</button>
+    </div>
+    <div class="bm-list" id="bm-list"></div>
+    <div class="bm-empty" id="bm-empty">
+      <div class="bm-empty-icon">☆</div>
+      <p>还没有收藏</p>
+      <span>点击地址栏右侧的 ☆ 收藏当前页面</span>
+    </div>
+    <div class="bm-tip">提示：点击收藏项可在当前标签打开</div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

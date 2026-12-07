@@ -1,0 +1,17 @@
+{
+  "name": "nex-browser",
+  "version": "1.0.0",
+  "description": "仿真云浏览器：CDP 流式推屏 + 真浏览器式界面",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "playwright-core": "^1.49.0",
+    "ws": "^8.16.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

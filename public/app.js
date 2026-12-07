@@ -1,0 +1,691 @@
+const $ = (sel) => document.querySelector(sel);
+
+const screenEl = $('#screen');
+const viewportEl = $('#viewport');
+const urlInput = $('#url-input');
+const tabStrip = $('#tab-strip');
+const welcomeEl = $('#welcome');
+const loadingBar = $('#loading-bar');
+const connPill = $('#conn-pill');
+const connText = $('#conn-text');
+const statusUrl = $('#status-url');
+const statusFps = $('#status-fps');
+const secureIcon = $('#secure-icon');
+const capture = $('#keyboard-capture');
+const contextMenu = $('#context-menu');
+const browserMenu = $('#browser-menu');
+const toastEl = $('#toast');
+const bookmarksPanel = $('#bookmarks-panel');
+const bookmarksList = $('#bm-list');
+const bookmarksEmpty = $('#bm-empty');
+const btnStar = $('#btn-star');
+
+let ws = null;
+let seq = 0;
+let reconnectTimer = null;
+let heartbeatTimer = null;
+let state = { tabs: [], activeTabId: null, url: '', title: '', loading: false };
+let bookmarks = [];
+let bookmarksOpen = false;
+let deviceSize = { width: 1366, height: 768 };
+let lastFrameTime = 0;
+let frameCount = 0;
+let composing = false;
+let lastCompositionTime = 0;
+let pendingTypes = '';
+let typeTimer = null;
+
+// ---------- 音频播放（Web Audio，按时间顺序拼接 PCM 块） ----------
+let audioCtx = null;
+let audioGain = null;
+let audioNextTime = 0;
+let audioMuted = false;
+
+function ensureAudioContext() {
+  if (audioCtx) {
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    return audioCtx;
+  }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  audioCtx = new AC();
+  audioGain = audioCtx.createGain();
+  audioGain.gain.value = audioMuted ? 0 : 1;
+  audioGain.connect(audioCtx.destination);
+  audioNextTime = audioCtx.currentTime + 0.05;
+  return audioCtx;
+}
+
+function base64ToInt16(b64) {
+  const bin = atob(b64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  return new Int16Array(bytes.buffer);
+}
+
+function playAudioChunk(message) {
+  if (!message.data) return;
+  const ctx = ensureAudioContext();
+  if (!ctx) return;
+  const samples = base64ToInt16(message.data);
+  if (!samples.length) return;
+  const rate = message.rate || 16000;
+  const channels = message.channels || 1;
+  const frames = samples.length / channels;
+  const buffer = ctx.createBuffer(channels, frames, rate);
+  for (let ch = 0; ch < channels; ch++) {
+    const out = buffer.getChannelData(ch);
+    for (let i = 0; i < frames; i++) {
+      out[i] = samples[i * channels + ch] / 32768;
+    }
+  }
+  const src = ctx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(audioGain);
+  // 防止漂移：落后太多则重新对齐到当前时间
+  if (audioNextTime < ctx.currentTime) audioNextTime = ctx.currentTime + 0.02;
+  src.start(audioNextTime);
+  audioNextTime += buffer.duration;
+}
+
+// 用户首次交互时解锁音频（浏览器自动播放策略）
+function unlockAudio() {
+  ensureAudioContext();
+  document.removeEventListener('pointerdown', unlockAudio);
+  document.removeEventListener('keydown', unlockAudio);
+}
+document.addEventListener('pointerdown', unlockAudio);
+document.addEventListener('keydown', unlockAudio);
+
+// ---------- 连接 ----------
+function connect() {
+  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const shareCode = new URLSearchParams(location.search).get('sharecode');
+  const query = shareCode ? `?sharecode=${encodeURIComponent(shareCode)}` : '';
+  ws = new WebSocket(`${protocol}//${location.host}/ws${query}`);
+
+  ws.onopen = () => {
+    setConnection(true);
+    startHeartbeat();
+  };
+
+  ws.onmessage = (event) => {
+    let message;
+    try {
+      message = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (message.type === 'frame') {
+      applyFrame(message);
+    } else if (message.type === 'audio') {
+      playAudioChunk(message);
+    } else if (message.type === 'tabs') {
+      applyTabs(message);
+      reportViewport(); // 后端就绪后再同步视口尺寸
+    } else if (message.type === 'bookmarks') {
+      applyBookmarks(message);
+    } else if (message.type === 'download') {
+      handleDownload(message);
+    } else if (message.type === 'error') {
+      showToast(message.message);
+    } else if (message.type === 'pageerror') {
+      showToast(`页面返回 ${message.status}（云端网络波动），按 Ctrl+R 刷新重试即可`, 5000);
+    } else if (message.type === 'result' && message.ok === false) {
+      showToast(message.error || '操作失败');
+    }
+  };
+
+  ws.onclose = () => {
+    setConnection(false);
+    stopHeartbeat();
+    loadingBar.classList.remove('show');
+    reconnectTimer = setTimeout(connect, 2000);
+  };
+
+  ws.onerror = () => {};
+}
+
+function send(payload) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    showToast('正在连接云端浏览器，请稍候…');
+    return;
+  }
+  ws.send(JSON.stringify({ id: ++seq, ...payload }));
+}
+
+// 把可视区域尺寸同步给云端，让远程页面按容器比例渲染，避免画面被拉伸变形。
+let lastViewportReport = '';
+function reportViewport() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const rect = viewportEl.getBoundingClientRect();
+  const width = Math.max(320, Math.round(rect.width));
+  const height = Math.max(240, Math.round(rect.height));
+  const key = `${width}x${height}`;
+  if (key === lastViewportReport) return;
+  lastViewportReport = key;
+  ws.send(JSON.stringify({ type: 'setViewport', width, height }));
+}
+// 窗口尺寸变化时重新适配（防抖）
+let viewportResizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(viewportResizeTimer);
+  viewportResizeTimer = setTimeout(reportViewport, 180);
+});
+
+function startHeartbeat() {
+  stopHeartbeat();
+  heartbeatTimer = setInterval(() => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'ping' }));
+    }
+  }, 25000);
+}
+function stopHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+function setConnection(online) {
+  connPill.classList.toggle('online', online);
+  connPill.classList.toggle('offline', !online);
+  connText.textContent = online ? '已连接' : '重连中';
+}
+
+// ---------- 帧渲染 ----------
+function applyFrame(message) {
+  if (message.data) {
+    screenEl.src = message.data;
+    deviceSize = {
+      width: message.deviceWidth || 1366,
+      height: message.deviceHeight || 768,
+    };
+    welcomeEl.classList.add('hidden');
+  }
+  if (message.url !== undefined) state.url = message.url;
+  if (message.title !== undefined) state.title = message.title;
+  if (message.loading !== undefined) state.loading = message.loading;
+  urlInput.value = state.url && state.url !== 'about:blank' ? state.url : '';
+  statusUrl.textContent = state.title || state.url || '就绪';
+  secureIcon.classList.toggle('insecure', !/^https:\/\//i.test(state.url || ''));
+  updateStar();
+
+  loadingBar.classList.toggle('show', !!state.loading);
+
+  // 简单帧率统计
+  const now = Date.now();
+  frameCount++;
+  if (now - lastFrameTime >= 1000) {
+    statusFps.textContent = `${frameCount} 帧/秒`;
+    frameCount = 0;
+    lastFrameTime = now;
+  }
+}
+
+function applyTabs(message) {
+  state.tabs = message.tabs || [];
+  state.activeTabId = message.activeTabId;
+  if (message.loading !== undefined) state.loading = message.loading;
+  renderTabs();
+}
+
+function renderTabs() {
+  tabStrip.innerHTML = '';
+  state.tabs.forEach((tab) => {
+    const el = document.createElement('div');
+    el.className = 'tab' + (tab.id === state.activeTabId ? ' active' : '');
+    const initial = (tab.title || tab.url || '新').trim().charAt(0).toUpperCase();
+    el.innerHTML = `
+      <span class="tab-favicon">${escapeHtml(initial)}</span>
+      <span class="tab-title" title="${escapeHtml(tab.title || tab.url || '')}">${escapeHtml(displayTitle(tab))}</span>
+      <span class="tab-close" title="关闭">×</span>
+    `;
+    el.addEventListener('mousedown', (event) => {
+      if (event.target.classList.contains('tab-close')) {
+        event.stopPropagation();
+        send({ type: 'closeTab', tabId: tab.id });
+      } else {
+        send({ type: 'switchTab', tabId: tab.id });
+      }
+    });
+    tabStrip.appendChild(el);
+  });
+}
+
+function displayTitle(tab) {
+  if (tab.title) return tab.title;
+  if (!tab.url || tab.url === 'about:blank') return '新标签页';
+  try {
+    return new URL(tab.url).hostname;
+  } catch {
+    return tab.url.slice(0, 30);
+  }
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[c]);
+}
+
+// ---------- 下载 ----------
+function handleDownload(message) {
+  if (message.error) {
+    showToast(`下载失败: ${message.error}`);
+    return;
+  }
+  // 新方案：文件已落盘到云端，走同源 HTTP 链接用浏览器原生下载（支持大文件、流式、不占内存）
+  if (message.downloadId) {
+    const a = document.createElement('a');
+    // 线上网关要求 URL 带 sharecode，否则返回 403「链接不完整」
+    a.href = `/api/download/${encodeURIComponent(message.downloadId)}${location.search}`;
+    a.download = message.filename || 'download';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    const size = message.size ? ` (${formatSize(message.size)})` : '';
+    showToast(`已下载: ${message.filename}${size}`);
+    return;
+  }
+  // 兼容旧版 base64 回传（理论上不会再触发）
+  if (message.data) {
+    try {
+      const base64 = message.data.split(',')[1];
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const blob = new Blob([bytes], { type: 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = message.filename || 'download';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+      showToast(`已下载: ${message.filename}`);
+    } catch (error) {
+      showToast(`下载失败: ${error.message}`);
+    }
+  }
+}
+
+function formatSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+// ---------- 收藏夹 ----------
+function applyBookmarks(message) {
+  bookmarks = Array.isArray(message.bookmarks) ? message.bookmarks : [];
+  renderBookmarks();
+  updateStar();
+}
+
+function isCurrentBookmarked() {
+  if (!state.url || state.url === 'about:blank') return false;
+  return bookmarks.some((b) => b.url === state.url);
+}
+
+function updateStar() {
+  const active = isCurrentBookmarked();
+  btnStar.classList.toggle('starred', active);
+  btnStar.title = active ? '取消收藏' : '收藏当前页面';
+}
+
+function toggleBookmark() {
+  if (!state.url || state.url === 'about:blank') {
+    showToast('当前页面无法收藏');
+    return;
+  }
+  if (isCurrentBookmarked()) {
+    const bm = bookmarks.find((b) => b.url === state.url);
+    send({ type: 'removeBookmark', id: bm ? bm.id : undefined, url: state.url });
+    showToast('已取消收藏');
+  } else {
+    send({ type: 'addBookmark', url: state.url, title: state.title || state.url });
+    showToast('已收藏: ' + (state.title || state.url));
+  }
+}
+
+function renderBookmarks() {
+  bookmarksList.innerHTML = '';
+  bookmarks.forEach((bm) => {
+    const el = document.createElement('div');
+    el.className = 'bm-item';
+    const initial = (bm.title || bm.url || '☆').trim().charAt(0).toUpperCase();
+    el.innerHTML = `
+      <span class="bm-favicon">${escapeHtml(initial)}</span>
+      <span class="bm-info">
+        <span class="bm-name" title="${escapeHtml(bm.title || bm.url)}">${escapeHtml(bm.title || bm.url)}</span>
+        <span class="bm-url" title="${escapeHtml(bm.url)}">${escapeHtml(prettyUrl(bm.url))}</span>
+      </span>
+      <button class="bm-delete" title="删除收藏">×</button>
+    `;
+    el.addEventListener('click', (event) => {
+      if (event.target.classList.contains('bm-delete')) {
+        event.stopPropagation();
+        send({ type: 'removeBookmark', id: bm.id, url: bm.url });
+        showToast('已删除收藏');
+      } else {
+        welcomeEl.classList.add('hidden');
+        send({ type: 'navigate', url: bm.url });
+        setBookmarksOpen(false);
+      }
+    });
+    bookmarksList.appendChild(el);
+  });
+  bookmarksEmpty.classList.toggle('hidden', bookmarks.length > 0);
+}
+
+function prettyUrl(url) {
+  try {
+    const u = new URL(url);
+    return (u.hostname + u.pathname).slice(0, 60);
+  } catch {
+    return String(url).slice(0, 60);
+  }
+}
+
+function setBookmarksOpen(open) {
+  bookmarksOpen = open;
+  bookmarksPanel.classList.toggle('show', open);
+  if (open) {
+    contextMenu.classList.remove('show');
+    browserMenu.classList.remove('show');
+  }
+}
+
+// ---------- 地址栏 ----------
+function navigate() {
+  const value = urlInput.value.trim();
+  if (!value) return;
+  welcomeEl.classList.add('hidden');
+  send({ type: 'navigate', url: value });
+  urlInput.blur();
+  capture.focus({ preventScroll: true });
+}
+urlInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    navigate();
+  } else if (event.key === 'Escape') {
+    urlInput.value = state.url || '';
+    urlInput.blur();
+    capture.focus({ preventScroll: true });
+  }
+});
+urlInput.addEventListener('focus', () => urlInput.select());
+
+// ---------- 导航按钮 ----------
+$('#btn-back').addEventListener('click', () => send({ type: 'back' }));
+$('#btn-forward').addEventListener('click', () => send({ type: 'forward' }));
+$('#btn-reload').addEventListener('click', () => send({ type: 'reload' }));
+
+// 声音开关：默认开启（首次交互后解锁），点击切换静音
+$('#btn-sound').addEventListener('click', () => {
+  audioMuted = !audioMuted;
+  if (audioGain) audioGain.gain.value = audioMuted ? 0 : 1;
+  const btn = $('#btn-sound');
+  btn.classList.toggle('muted', audioMuted);
+  btn.title = audioMuted ? '开启声音' : '静音';
+  $('#sound-icon').innerHTML = audioMuted
+    ? '<path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM16.5 12c0-.53-.11-1.04-.29-1.5l1.5-1.5c.5.92.79 1.96.79 3s-.29 2.08-.79 3l-1.5-1.5c.18-.46.29-.97.29-1.5z"/>'
+    : '<path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/>';
+});
+$('#new-tab-btn').addEventListener('click', () => {
+  send({ type: 'newTab' });
+  setTimeout(() => { urlInput.focus(); }, 200);
+});
+btnStar.addEventListener('click', toggleBookmark);
+$('#btn-bookmarks').addEventListener('click', (event) => {
+  event.stopPropagation();
+  setBookmarksOpen(!bookmarksOpen);
+});
+$('#bm-close').addEventListener('click', (event) => {
+  event.stopPropagation();
+  setBookmarksOpen(false);
+});
+
+// ---------- 坐标映射 ----------
+function toViewport(event) {
+  const rect = screenEl.getBoundingClientRect();
+  // 画面用 object-fit: contain 居中显示，先算出图像在元素内的真实显示区域（扣掉黑边）。
+  // 帧尺寸每帧可能波动，不能用作坐标基准；用图像自然尺寸推显示区域最稳。
+  const imgW = screenEl.naturalWidth || rect.width;
+  const imgH = screenEl.naturalHeight || rect.height;
+  const scale = Math.min(rect.width / imgW, rect.height / imgH);
+  const dispW = imgW * scale;
+  const dispH = imgH * scale;
+  const offsetX = (rect.width - dispW) / 2;
+  const offsetY = (rect.height - dispH) / 2;
+  // deviceSize（帧携带）就是远程页面真实 CSS 视口尺寸，也是 CDP 鼠标坐标的坐标系。
+  // 把「显示区域内的相对位置」按远程视口尺寸映射，得到正确的页面坐标。
+  const remoteW = deviceSize.width;
+  const remoteH = deviceSize.height;
+  let x = (event.clientX - rect.left - offsetX) / dispW * remoteW;
+  let y = (event.clientY - rect.top - offsetY) / dispH * remoteH;
+  x = Math.max(0, Math.min(remoteW, x));
+  y = Math.max(0, Math.min(remoteH, y));
+  return { x, y };
+}
+
+// ---------- 鼠标交互 ----------
+let lastMouse = { x: 0, y: 0 };
+
+viewportEl.addEventListener('mousedown', (event) => {
+  if (event.target === urlInput) return;
+  hideMenus();
+  event.preventDefault(); // 阻止焦点转移，保证键盘捕获框保持焦点
+  const { x, y } = toViewport(event);
+  lastMouse = { x, y };
+  send({ type: 'mouseMove', x, y });
+  const button = event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'left';
+  if (button === 'right') {
+    send({ type: 'mouseDown', button });
+    send({ type: 'mouseUp', button });
+    showContextMenu(event.clientX, event.clientY);
+  } else {
+    send({ type: 'click', x, y, button, clickCount: event.detail || 1 });
+  }
+  // 保持键盘捕获焦点，并把插入光标放到点击位置附近（中文输入法候选框定位）
+  positionCapture(event.clientX, event.clientY);
+  capture.focus({ preventScroll: true });
+});
+
+viewportEl.addEventListener('mousemove', (event) => {
+  const { x, y } = toViewport(event);
+  if (Math.abs(x - lastMouse.x) > 2 || Math.abs(y - lastMouse.y) > 2) {
+    lastMouse = { x, y };
+    send({ type: 'mouseMove', x, y });
+  }
+});
+
+viewportEl.addEventListener('wheel', (event) => {
+  event.preventDefault();
+  send({ type: 'wheel', deltaX: Math.round(event.deltaX), deltaY: Math.round(event.deltaY) });
+}, { passive: false });
+
+viewportEl.addEventListener('contextmenu', (event) => event.preventDefault());
+
+function positionCapture(clientX, clientY) {
+  const rect = viewportEl.getBoundingClientRect();
+  capture.style.left = `${Math.max(0, clientX - rect.left)}px`;
+  capture.style.top = `${Math.max(0, clientY - rect.top)}px`;
+}
+
+// ---------- 键盘输入 ----------
+// beforeinput / compositionend 处理文本输入；keydown 处理功能键与组合键。
+capture.addEventListener('compositionstart', () => { composing = true; });
+capture.addEventListener('compositionend', (event) => {
+  composing = false;
+  lastCompositionTime = Date.now();
+  if (event.data) flushType();
+  if (event.data) send({ type: 'type', text: event.data });
+  capture.value = '';
+});
+capture.addEventListener('beforeinput', (event) => {
+  if (composing || Date.now() - lastCompositionTime < 100) return;
+  if (event.data) {
+    event.preventDefault();
+    pendingTypes += event.data;
+    scheduleFlushType();
+  }
+  capture.value = '';
+});
+
+function scheduleFlushType() {
+  if (typeTimer) clearTimeout(typeTimer);
+  typeTimer = setTimeout(() => { flushType(); }, 60);
+}
+function flushType() {
+  if (typeTimer) {
+    clearTimeout(typeTimer);
+    typeTimer = null;
+  }
+  if (pendingTypes) {
+    send({ type: 'type', text: pendingTypes });
+    pendingTypes = '';
+  }
+}
+
+// 浏览器级快捷键：在 capture 上拦截
+capture.addEventListener('keydown', (event) => {
+  // Ctrl / Meta 组合键
+  if (event.ctrlKey || event.metaKey) {
+    const key = event.key.toLowerCase();
+    if (key === 'l') { event.preventDefault(); urlInput.focus(); return; }
+    if (key === 't') { event.preventDefault(); send({ type: 'newTab' }); setTimeout(() => urlInput.focus(), 150); return; }
+    if (key === 'w') { event.preventDefault(); send({ type: 'closeTab', tabId: state.activeTabId }); return; }
+    if (key === 'r') { event.preventDefault(); flushType(); send({ type: 'reload' }); return; }
+    if (event.shiftKey && key === 'o') { event.preventDefault(); setBookmarksOpen(!bookmarksOpen); return; }
+    // 其余组合键透传给远程页面
+    flushType();
+    const combo = buildCombo(event);
+    if (combo) { event.preventDefault(); send({ type: 'key', combo }); }
+    return;
+  }
+  if (event.altKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+    event.preventDefault();
+    flushType();
+    send({ type: 'back' });
+    return;
+  }
+  if (event.key === 'Enter' || event.key === 'Tab' || event.key === 'Escape' ||
+      event.key.startsWith('Arrow') || event.key === 'Backspace' || event.key === 'Delete' ||
+      event.key === 'Home' || event.key === 'End' || event.key === 'PageUp' || event.key === 'PageDown' ||
+      /^F\d+$/.test(event.key)) {
+    flushType();
+    event.preventDefault();
+    send({ type: 'key', combo: mapKey(event.key) });
+  }
+});
+
+function buildCombo(event) {
+  const parts = [];
+  if (event.ctrlKey) parts.push('Control');
+  if (event.metaKey) parts.push('Meta');
+  if (event.altKey) parts.push('Alt');
+  if (event.shiftKey) parts.push('Shift');
+  let key = event.key;
+  if (key === ' ') key = 'Space';
+  if (key.length === 1) key = key.toLowerCase();
+  parts.push(key);
+  return parts.join('+');
+}
+
+function mapKey(key) {
+  const map = { ' ': 'Space', Escape: 'Escape' };
+  return map[key] || key;
+}
+
+// 全局快捷键（即使焦点不在 capture 上）
+document.addEventListener('keydown', (event) => {
+  if (event.target === urlInput) return;
+  if (event.key === 'F5') {
+    event.preventDefault();
+    send({ type: 'reload' });
+  }
+  if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'o') {
+    event.preventDefault();
+    setBookmarksOpen(!bookmarksOpen);
+  }
+});
+
+// ---------- 右键菜单 ----------
+function showContextMenu(x, y) {
+  contextMenu.style.left = `${x}px`;
+  contextMenu.style.top = `${y}px`;
+  contextMenu.classList.add('show');
+  browserMenu.classList.remove('show');
+}
+$('#btn-menu').addEventListener('click', (event) => {
+  event.stopPropagation();
+  const rect = $('#btn-menu').getBoundingClientRect();
+  browserMenu.style.left = `${rect.left - 120}px`;
+  browserMenu.style.top = `${rect.bottom + 4}px`;
+  browserMenu.classList.toggle('show');
+  contextMenu.classList.remove('show');
+});
+document.addEventListener('click', (event) => {
+  hideMenus();
+  if (bookmarksOpen && !bookmarksPanel.contains(event.target) && event.target !== $('#btn-bookmarks')) {
+    setBookmarksOpen(false);
+  }
+});
+
+function hideMenus() {
+  contextMenu.classList.remove('show');
+  browserMenu.classList.remove('show');
+}
+
+contextMenu.addEventListener('click', (event) => {
+  const item = event.target.closest('.ctx-item');
+  if (!item) return;
+  const act = item.dataset.act;
+  if (act === 'back') send({ type: 'back' });
+  else if (act === 'forward') send({ type: 'forward' });
+  else if (act === 'reload') send({ type: 'reload' });
+  else if (act === 'copyurl') copyText(state.url || '');
+  else if (act === 'selectall') { flushType(); send({ type: 'key', combo: 'Control+a' }); }
+  else if (act === 'source') send({ type: 'navigate', url: `view-source:${state.url}` });
+  hideMenus();
+});
+
+browserMenu.addEventListener('click', (event) => {
+  const item = event.target.closest('.ctx-item');
+  if (!item) return;
+  const act = item.dataset.act;
+  if (act === 'newtab') { send({ type: 'newTab' }); setTimeout(() => urlInput.focus(), 150); }
+  else if (act === 'closetab') send({ type: 'closeTab', tabId: state.activeTabId });
+  else if (act === 'reload') send({ type: 'reload' });
+  else if (act === 'focusaddr') urlInput.focus();
+  else if (act === 'bookmarks') setBookmarksOpen(true);
+  else if (act === 'about') showToast('Nex Browser · 云端渲染，本地体验');
+  hideMenus();
+});
+
+function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => showToast('已复制页面地址')).catch(() => showToast('复制失败'));
+  } else {
+    showToast('当前环境不支持剪贴板');
+  }
+}
+
+// ---------- Toast ----------
+let toastTimer = null;
+function showToast(message, duration = 3000) {
+  toastEl.textContent = message;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), duration);
+}
+
+// ---------- 启动 ----------
+connect();
+setTimeout(() => capture.focus({ preventScroll: true }), 300);

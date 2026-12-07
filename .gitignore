@@ -1,0 +1,9 @@
+node_modules/
+nohup.out
+*.log
+
+# 本地运行时状态（含登录态 cookie，绝不能提交）
+.browser-state.json
+.browser-profile/
+.bookmarks.json
+.downloads/
