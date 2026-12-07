@@ -8,15 +8,31 @@ import { BrowserSession, setDownloadHandler, flushSave } from './src/browser-man
 import { subscribeAudio } from './src/audio-capture.js';
 import { getDownload } from './src/download-store.js';
 import { listBookmarks, addBookmark, removeBookmark, flushBookmarks } from './src/bookmarks.js';
+import { recognizeImage, ocrReady } from './src/ocr.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
 const IDLE_TIMEOUT = 30 * 60 * 1000;
 
 const app = express();
+// 屏幕 OCR：前端把框选区域裁成 PNG data URL POST 上来，体积可能几 MB，需要放开默认 100kb 限制
+app.use(express.json({ limit: '16mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/health', (_req, res) => {
   res.json({ ok: true, service: 'nex-browser', uptime: process.uptime() });
+});
+
+// 屏幕文字识别（OCR）：{ image: dataURL, psm? } -> { ok, text }
+app.post('/api/ocr', async (req, res) => {
+  if (!ocrReady()) {
+    return res.status(503).json({ ok: false, error: '云端 OCR 未就绪（缺少语言包）' });
+  }
+  try {
+    const text = await recognizeImage(req.body?.image, { psm: req.body?.psm });
+    res.json({ ok: true, text });
+  } catch (error) {
+    res.status(400).json({ ok: false, error: error.message || '识别失败' });
+  }
 });
 
 // 下载文件：前端收到 download 消息后用此链接触发浏览器原生下载（支持大文件、流式传输）

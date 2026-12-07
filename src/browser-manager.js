@@ -561,6 +561,32 @@ export class BrowserSession {
         scheduleSave();
         return {};
 
+      case 'paste': {
+        // 本地剪贴板 -> 云端页面。先确认远程有可编辑焦点，否则 insertText 会静默丢失，
+        // 用户会以为"粘贴没反应"，这里显式提示。
+        if (!page) return { editable: false };
+        const text = String(params.text ?? '');
+        if (!text) return { editable: false };
+        let editable = true;
+        try {
+          editable = await page.evaluate(() => {
+            const el = document.activeElement;
+            if (!el) return false;
+            if (el.isContentEditable) return true;
+            return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+          });
+        } catch {
+          editable = true; // 页面正在导航等情况，按可编辑处理，尽量把内容送进去
+        }
+        if (editable) {
+          await page.keyboard.insertText(text);
+        } else {
+          this.notify({ type: 'toast', message: '当前页面没有输入框焦点，先点一下要粘贴的位置' });
+        }
+        scheduleSave();
+        return { editable };
+      }
+
       case 'contextMenu':
         // 右键：在坐标处派发真正的右键事件
         if (page) {

@@ -14,20 +14,29 @@ function run(cmd) {
   }
 }
 
+function xvfbAlive() {
+  // 只看 socket 文件不可靠：进程死后残留文件会让检测误判，必须实际探测 display 是否可连
+  if (run('test -e /tmp/.X11-unix/X99 && echo yes') !== 'yes') return false;
+  return run(`DISPLAY=${DISPLAY} xdpyinfo >/dev/null 2>&1 && echo yes`) === 'yes';
+}
+
 function ensureXvfb() {
-  if (run('test -e /tmp/.X11-unix/X99 && echo yes') === 'yes') {
+  if (xvfbAlive()) {
     console.log('[audio-infra] Xvfb :99 已运行');
     return;
   }
+  // 清理可能残留的 socket/lock 和僵尸进程，再重新启动
+  run('pkill -x Xvfb 2>/dev/null'); // 精确匹配进程名，避免 -f 匹配到执行命令的 shell 自身
+  run('rm -f /tmp/.X11-unix/X99 /tmp/.X99-lock');
   console.log('[audio-infra] 启动 Xvfb :99');
   const p = spawn('Xvfb', [DISPLAY, '-screen', '0', '1920x1200x24', '-nolisten', 'tcp'], {
     detached: true,
     stdio: 'ignore',
   });
   p.unref();
-  // 等待 socket 出现
-  for (let i = 0; i < 30; i++) {
-    if (run('test -e /tmp/.X11-unix/X99 && echo yes') === 'yes') break;
+  // 等待 display 真正可用
+  for (let i = 0; i < 40; i++) {
+    if (xvfbAlive()) break;
     execSync('sleep 0.1');
   }
 }

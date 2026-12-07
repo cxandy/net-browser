@@ -46,6 +46,9 @@
 
       <div class="toolbar-right">
         <div class="conn-pill" id="conn-pill"><span class="conn-dot"></span><span id="conn-text">连接中</span></div>
+        <button class="nav-btn" id="btn-ocr" title="识别屏幕文字 (Ctrl+Shift+X)">
+          <svg viewBox="0 0 24 24"><path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zm7 1.4V9h4.6L14 4.4zM8.5 12h7v1.5h-7V12zm0 3h5v1.5h-5V15z"/></svg>
+        </button>
         <button class="nav-btn" id="btn-bookmarks" title="收藏夹 (Ctrl+Shift+O)">
           <svg viewBox="0 0 24 24"><path d="M4 4h6c1.1 0 2 .9 2 2 0-1.1.9-2 2-2h6a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-6c-1.1 0-2-.9-2-2 0 1.1-.9 2-2 2H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm5 2H5v12h4c.55 0 1-.45 1-1V7c0-.55-.45-1-1-1zm6 0v12c0 .55.45 1 1 1h4V5h-4c-.55 0-1 .45-1 1z"/></svg>
         </button>
@@ -70,6 +73,12 @@
           <span>输入网址直达</span><span>·</span><span>输入关键词搜索</span><span>·</span><span>登录态自动保留</span>
         </div>
       </div>
+      <!-- 屏幕 OCR：冻结当前帧后拖拽框选 -->
+      <div class="ocr-overlay" id="ocr-overlay">
+        <img class="ocr-freeze" id="ocr-freeze" alt="" draggable="false">
+        <div class="ocr-hint" id="ocr-hint">拖拽框选要识别的文字区域 · Esc 取消</div>
+        <div class="ocr-box" id="ocr-box"></div>
+      </div>
       <textarea id="keyboard-capture" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="键盘输入"></textarea>
     </div>
 
@@ -88,6 +97,7 @@
     <div class="ctx-sep"></div>
     <div class="ctx-item" data-act="copyurl">复制页面地址</div>
     <div class="ctx-item" data-act="selectall">全选</div>
+    <div class="ctx-item" data-act="ocr">识别屏幕文字… <kbd>Ctrl+Shift+X</kbd></div>
     <div class="ctx-sep"></div>
     <div class="ctx-item" data-act="source">查看页面源代码</div>
   </div>
@@ -117,6 +127,23 @@
       <span>点击地址栏右侧的 ☆ 收藏当前页面</span>
     </div>
     <div class="bm-tip">提示：点击收藏项可在当前标签打开</div>
+  </div>
+
+  <!-- 屏幕 OCR 识别结果 -->
+  <div class="ocr-panel" id="ocr-panel">
+    <div class="ocr-panel-header">
+      <span class="ocr-panel-title">识别结果</span>
+      <span class="ocr-status" id="ocr-status"></span>
+      <button class="ocr-close" id="ocr-close" title="关闭">×</button>
+    </div>
+    <div class="ocr-panel-body">
+      <textarea id="ocr-text" spellcheck="false" placeholder="识别结果会显示在这里，可直接编辑"></textarea>
+    </div>
+    <div class="ocr-panel-footer">
+      <button class="ocr-btn ghost" id="ocr-retry">重新框选</button>
+      <button class="ocr-btn" id="ocr-copy">复制到本地</button>
+      <button class="ocr-btn primary" id="ocr-paste">粘贴到页面</button>
+    </div>
   </div>
 
   <div class="toast" id="toast"></div>

@@ -128,6 +128,8 @@ function connect() {
       applyBookmarks(message);
     } else if (message.type === 'download') {
       handleDownload(message);
+    } else if (message.type === 'toast') {
+      showToast(message.message, 4000);
     } else if (message.type === 'error') {
       showToast(message.message);
     } else if (message.type === 'pageerror') {
@@ -558,11 +560,14 @@ capture.addEventListener('keydown', (event) => {
   // Ctrl / Meta 组合键
   if (event.ctrlKey || event.metaKey) {
     const key = event.key.toLowerCase();
+    // Ctrl+V：不发给远程（远程剪贴板是空的），交给原生 paste 事件把本地文本送进页面
+    if (key === 'v') return;
     if (key === 'l') { event.preventDefault(); urlInput.focus(); return; }
     if (key === 't') { event.preventDefault(); send({ type: 'newTab' }); setTimeout(() => urlInput.focus(), 150); return; }
     if (key === 'w') { event.preventDefault(); send({ type: 'closeTab', tabId: state.activeTabId }); return; }
     if (key === 'r') { event.preventDefault(); flushType(); send({ type: 'reload' }); return; }
     if (event.shiftKey && key === 'o') { event.preventDefault(); setBookmarksOpen(!bookmarksOpen); return; }
+    if (event.shiftKey && key === 'x') { event.preventDefault(); enterOcrMode(); return; }
     // 其余组合键透传给远程页面
     flushType();
     const combo = buildCombo(event);
@@ -605,6 +610,25 @@ function mapKey(key) {
 
 // 全局快捷键（即使焦点不在 capture 上）
 document.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented) return;
+  // 框选模式：Esc 取消
+  if (ocrMode && event.key === 'Escape') {
+    event.preventDefault();
+    exitOcrMode();
+    return;
+  }
+  // 识别结果面板：Esc 关闭
+  if (event.key === 'Escape' && ocrPanel.classList.contains('show')) {
+    event.preventDefault();
+    ocrPanel.classList.remove('show');
+    capture.focus({ preventScroll: true });
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'x') {
+    event.preventDefault();
+    enterOcrMode();
+    return;
+  }
   if (event.target === urlInput) return;
   if (event.key === 'F5') {
     event.preventDefault();
@@ -652,6 +676,7 @@ contextMenu.addEventListener('click', (event) => {
   else if (act === 'reload') send({ type: 'reload' });
   else if (act === 'copyurl') copyText(state.url || '');
   else if (act === 'selectall') { flushType(); send({ type: 'key', combo: 'Control+a' }); }
+  else if (act === 'ocr') enterOcrMode();
   else if (act === 'source') send({ type: 'navigate', url: `view-source:${state.url}` });
   hideMenus();
 });
@@ -676,6 +701,266 @@ function copyText(text) {
     showToast('当前环境不支持剪贴板');
   }
 }
+
+// ---------- 屏幕 OCR：框选取词、复制到本地、粘贴到页面 ----------
+const ocrOverlay = $('#ocr-overlay');
+const ocrFreeze = $('#ocr-freeze');
+const ocrBox = $('#ocr-box');
+const ocrPanel = $('#ocr-panel');
+const ocrTextEl = $('#ocr-text');
+const ocrStatusEl = $('#ocr-status');
+let ocrMode = false;
+let ocrDrag = null;
+
+function enterOcrMode() {
+  if (!screenEl.src || !screenEl.naturalWidth) {
+    showToast('页面还没加载好，稍后再试');
+    return;
+  }
+  hideMenus();
+  setBookmarksOpen(false);
+  ocrPanel.classList.remove('show');
+  if (document.activeElement === ocrTextEl) document.activeElement.blur();
+  ocrMode = true;
+  // 冻结当前帧：框选过程中画面不再刷新，所见即所裁
+  ocrFreeze.src = screenEl.src;
+  ocrBox.classList.remove('show');
+  ocrBox.style.width = '0px';
+  ocrBox.style.height = '0px';
+  ocrOverlay.classList.add('show');
+  capture.blur();
+}
+
+function exitOcrMode() {
+  ocrMode = false;
+  ocrDrag = null;
+  ocrOverlay.classList.remove('show');
+  ocrBox.classList.remove('show');
+  if (document.activeElement !== ocrTextEl) capture.focus({ preventScroll: true });
+}
+
+function overlayPoint(event) {
+  const rect = ocrOverlay.getBoundingClientRect();
+  return {
+    x: Math.min(Math.max(event.clientX - rect.left, 0), rect.width),
+    y: Math.min(Math.max(event.clientY - rect.top, 0), rect.height),
+  };
+}
+
+function drawOcrBox() {
+  if (!ocrDrag) return null;
+  const { start, current } = ocrDrag;
+  const left = Math.min(start.x, current.x);
+  const top = Math.min(start.y, current.y);
+  const width = Math.abs(current.x - start.x);
+  const height = Math.abs(current.y - start.y);
+  ocrBox.style.left = `${left}px`;
+  ocrBox.style.top = `${top}px`;
+  ocrBox.style.width = `${width}px`;
+  ocrBox.style.height = `${height}px`;
+  return { left, top, width, height };
+}
+
+ocrOverlay.addEventListener('pointerdown', (event) => {
+  if (!ocrMode || event.button !== 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  ocrDrag = { start: overlayPoint(event), current: overlayPoint(event) };
+  ocrBox.classList.add('show');
+  drawOcrBox();
+  try { ocrOverlay.setPointerCapture(event.pointerId); } catch { /* 忽略 */ }
+});
+
+ocrOverlay.addEventListener('pointermove', (event) => {
+  if (!ocrDrag) return;
+  event.preventDefault();
+  ocrDrag.current = overlayPoint(event);
+  drawOcrBox();
+});
+
+ocrOverlay.addEventListener('pointerup', (event) => {
+  if (!ocrDrag) return;
+  event.preventDefault();
+  ocrDrag.current = overlayPoint(event);
+  const box = drawOcrBox();
+  ocrDrag = null;
+  try { ocrOverlay.releasePointerCapture(event.pointerId); } catch { /* 忽略 */ }
+  if (!box || box.width < 6 || box.height < 6) {
+    ocrBox.classList.remove('show');
+    showToast('框选区域太小，请重新拖拽');
+    return;
+  }
+  // 必须在隐藏选框层之前裁剪，否则布局尺寸变成 0 无法换算坐标
+  let dataUrl;
+  try {
+    dataUrl = cropOcrRegion(box);
+  } catch (error) {
+    exitOcrMode();
+    showToast(`截取画面失败：${error.message}`);
+    return;
+  }
+  exitOcrMode();
+  recognizeSelection(dataUrl);
+});
+
+ocrOverlay.addEventListener('pointercancel', () => {
+  ocrDrag = null;
+  ocrBox.classList.remove('show');
+});
+
+// 框选期间不要把鼠标移动/滚轮透传给远程页面，避免页面状态被改动
+ocrOverlay.addEventListener('mousemove', (event) => event.stopPropagation());
+ocrOverlay.addEventListener('wheel', (event) => event.stopPropagation(), { passive: true });
+
+// 把「画面上框选的显示区域」换算回帧像素坐标后裁剪，小字自动放大，深色页面自动反色
+function cropOcrRegion(box) {
+  const imgW = ocrFreeze.naturalWidth;
+  const imgH = ocrFreeze.naturalHeight;
+  const rect = ocrFreeze.getBoundingClientRect();
+  if (!imgW || !imgH) throw new Error('画面不可用');
+  const scale = Math.min(rect.width / imgW, rect.height / imgH);
+  const dispW = imgW * scale;
+  const dispH = imgH * scale;
+  const offsetX = (rect.width - dispW) / 2;
+  const offsetY = (rect.height - dispH) / 2;
+
+  const rawSx = Math.round(((box.left - offsetX) / dispW) * imgW);
+  const rawSy = Math.round(((box.top - offsetY) / dispH) * imgH);
+  const rawSw = Math.round((box.width / dispW) * imgW);
+  const rawSh = Math.round((box.height / dispH) * imgH);
+  // 用户框选常常正好压在文字边缘，OCR 对半个字识别极差；向外扩一点把边缘字符补全
+  const pad = 8;
+  const sx = Math.max(0, rawSx - pad);
+  const sy = Math.max(0, rawSy - pad);
+  const sw = Math.max(1, Math.min(imgW - sx, rawSw + pad * 2));
+  const sh = Math.max(1, Math.min(imgH - sy, rawSh + pad * 2));
+
+  // 小字放大能显著提高识别率；同时限制最大边，避免 OCR 太慢
+  const up = Math.max(1, Math.min(3, Math.round(2600 / Math.max(sw, sh)) || 1));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(sw * up));
+  canvas.height = Math.max(1, Math.round(sh * up));
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(ocrFreeze, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+
+  // 暗色页面（夜间模式）反色成白底黑字，tesseract 对这种输入最准
+  try {
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const d = imageData.data;
+    const step = 4 * 97;
+    let sum = 0;
+    let samples = 0;
+    for (let i = 0; i < d.length; i += step) {
+      sum += d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
+      samples += 1;
+    }
+    if (samples && sum / samples < 110) {
+      for (let i = 0; i < d.length; i += 4) {
+        d[i] = 255 - d[i];
+        d[i + 1] = 255 - d[i + 1];
+        d[i + 2] = 255 - d[i + 2];
+      }
+      ctx.putImageData(imageData, 0, 0);
+    }
+  } catch { /* 跨域图片等场景忽略预处理 */ }
+
+  return canvas.toDataURL('image/png');
+}
+
+let ocrRequestSeq = 0;
+
+async function recognizeSelection(dataUrl) {
+  const seq = ++ocrRequestSeq;
+  ocrPanel.classList.add('show');
+  ocrStatusEl.textContent = '正在识别…';
+  ocrTextEl.value = '';
+  ocrTextEl.disabled = true;
+  try {
+    const response = await fetch(`/api/ocr${location.search}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image: dataUrl }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (seq !== ocrRequestSeq) return; // 用户已发起新一轮框选，旧结果丢弃
+    if (!response.ok || !data.ok) throw new Error(data.error || `识别失败(${response.status})`);
+    const text = String(data.text || '').trim();
+    ocrTextEl.disabled = false;
+    ocrTextEl.value = text;
+    const count = text.replace(/\s/g, '').length;
+    ocrStatusEl.textContent = text ? `识别完成 · ${count} 字` : '没识别到文字';
+    if (text) {
+      ocrTextEl.focus();
+      ocrTextEl.select();
+    } else {
+      showToast('没识别到文字，换个区域或放大页面再试', 4000);
+    }
+  } catch (error) {
+    if (seq !== ocrRequestSeq) return;
+    ocrTextEl.disabled = false;
+    ocrStatusEl.textContent = error.message;
+    showToast(error.message, 4000);
+  }
+}
+
+async function copyOcrResult() {
+  const text = ocrTextEl.value;
+  if (!text.trim()) {
+    showToast('没有可复制的文字');
+    return;
+  }
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error('unsupported');
+    await navigator.clipboard.writeText(text);
+    showToast('已复制到本地剪贴板');
+  } catch {
+    // 非安全上下文降级：选中文本后走 execCommand
+    ocrTextEl.focus();
+    ocrTextEl.select();
+    const ok = document.execCommand && document.execCommand('copy');
+    showToast(ok ? '已复制到本地剪贴板' : '复制失败，请手动选中复制');
+  }
+}
+
+function pasteOcrToPage() {
+  const text = ocrTextEl.value;
+  if (!text.trim()) {
+    showToast('没有可粘贴的文字');
+    return;
+  }
+  ocrPanel.classList.remove('show');
+  capture.focus({ preventScroll: true });
+  flushType();
+  send({ type: 'paste', text });
+}
+
+$('#btn-ocr').addEventListener('click', (event) => {
+  event.stopPropagation();
+  enterOcrMode();
+});
+$('#ocr-close').addEventListener('click', () => {
+  ocrPanel.classList.remove('show');
+  capture.focus({ preventScroll: true });
+});
+$('#ocr-copy').addEventListener('click', copyOcrResult);
+$('#ocr-paste').addEventListener('click', pasteOcrToPage);
+$('#ocr-retry').addEventListener('click', () => {
+  ocrPanel.classList.remove('show');
+  enterOcrMode();
+});
+
+// 本地剪贴板 -> 云端页面：Ctrl+V 时把文本直接 insertText 到远程焦点处
+capture.addEventListener('paste', (event) => {
+  const text = event.clipboardData && event.clipboardData.getData('text/plain');
+  capture.value = '';
+  if (!text) return;
+  event.preventDefault();
+  flushType();
+  // 成功与否由服务端判断：失败时会推 toast 提示（没有输入框焦点），成功时文字直接出现在页面上
+  send({ type: 'paste', text });
+});
 
 // ---------- Toast ----------
 let toastTimer = null;

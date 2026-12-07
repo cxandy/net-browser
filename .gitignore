@@ -7,3 +7,7 @@ nohup.out
 .browser-profile/
 .bookmarks.json
 .downloads/
+
+# OCR 语言模型体积大（chi_sim 约 44MB），用 npm run fetch-tessdata 拉取
+tessdata/*.traineddata
+tessdata/*.part
